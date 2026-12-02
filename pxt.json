@@ -9,7 +9,12 @@
         "README.md",
         "assets.json",
         "movement.ts",
-        "HUD.ts"
+        "HUD.ts",
+        "MAp.ts",
+        "Sonar.ts",
+        "Instruction.ts",
+        "Analytics.ts",
+        "Sound.ts"
     ],
     "testFiles": [
         "test.ts"
