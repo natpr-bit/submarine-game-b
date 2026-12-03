@@ -1,5 +1,5 @@
 // =========================================================
-// sonar.ts — Directional Forward-Cone Active Sonar (Game B)
+// sonar.ts — Downward SE/S/SW Directional Sonar Cone (Game B)
 // Requires: movement.ts, hud.ts, map.ts, analytics.ts, sound.ts
 // =========================================================
 
@@ -13,7 +13,7 @@ namespace BathysphereSonar {
         revealed: boolean
         scanned: boolean
         revealTimer: number
-        detectedDist: number    // Exact distance (m) recorded when pinged
+        detectedDist: number
         isBeacon: boolean
     }
 
@@ -21,15 +21,14 @@ namespace BathysphereSonar {
     export let active = false
     let pulseOriginX = 0
     let pulseOriginDepth = 0
-    let pulseDir = 1            // +1 = Facing Right (East), -1 = Facing Left (West)
+    let pulseAimX = 0           // -0.35 (SW bias), +0.35 (SE bias)
     let radiusMeters = 0
 
-    // Real-World Directional Cone Parameters
-    const MAX_SONAR_RANGE = 450
+    // Downward Wide-Angle Bathymetric Cone (covers South, South-East, and South-West)
+    const MAX_SONAR_RANGE = 420
     const PULSE_SPEED = 12
-    // Cone half-angle (~38 deg): |dy| <= |dx| * 0.78 (fast ratio check, no atan2 needed)
-    const CONE_SLOPE = 0.78
-    const CONE_HALF_RAD = 0.66  // ~38 degrees in radians for arc rendering
+    const CONE_HALF_RAD = 0.88  // ~50 deg half-angle (~100 deg total downward sweep)
+    const SAFE_WALL_MARGIN = 380
 
     // Game B Tactical Sonar Energy & Cooldown
     const SONAR_O2_COST = 3
@@ -48,13 +47,18 @@ namespace BathysphereSonar {
     export let beaconScanned = false
     let prevSpacePressed = false
 
-    // Fast two-tone acoustic contact alarm (non-blocking)
-    function triggerContactAlarm(distMeters: number, isBeacon: boolean) {
+    function triggerContactAlarm(isBeacon: boolean) {
         alarmFlashTimer = 18
         if (!BathysphereSound.muted) {
-            // High-pitched sonar target-lock ping
             music.playTone(isBeacon ? 1568 : 1318, 65)
         }
+    }
+
+    // Returns compass bearing ("S", "SE", or "SW") from origin to target
+    function getSouthBearing(dx: number, dy: number): string {
+        if (dx > 28) return "SE"
+        if (dx < -28) return "SW"
+        return "S"
     }
 
     export function reset() {
@@ -79,10 +83,10 @@ namespace BathysphereSonar {
 
         for (let i = 0; i < 10; i++) {
             let item = catalog[randint(0, catalog.length - 1)]
-            let minD = 250 + i * 310
+            let minD = 220 + i * 315
             let maxD = Math.min(3450, minD + 260)
             targets.push({
-                worldX: randint(-420, 420),
+                worldX: randint(-SAFE_WALL_MARGIN, SAFE_WALL_MARGIN),
                 depth: randint(minD, maxD),
                 name: item.name,
                 points: item.pts,
@@ -95,10 +99,9 @@ namespace BathysphereSonar {
             })
         }
 
-        // Final Mission Objective on the 3,600m Seafloor
         targets.push({
             worldX: randint(-240, 240),
-            depth: 3585,
+            depth: 3560,
             name: "RESEARCH BEACON",
             points: 1000,
             color: 7,
@@ -112,7 +115,7 @@ namespace BathysphereSonar {
 
     reset()
 
-    // Trigger Forward-Facing Directional Sonar Cone (-3% O2, 3.5s Cooldown)
+    // Trigger Downward South-East / South-West Sonar Sweep (-3% O2, 3.5s Cooldown)
     export function ping() {
         if (cooldown > 0) {
             let secsLeft = Math.ceil(cooldown / 30)
@@ -136,12 +139,13 @@ namespace BathysphereSonar {
         active = true
         pulseOriginX = BathysphereMovement.subX
         pulseOriginDepth = BathysphereMovement.subDepth
-        pulseDir = BathysphereMovement.facingRight ? 1 : -1
-        radiusMeters = 10
+        // Steer downward cone slightly toward South-East (facing right) or South-West (facing left)
+        pulseAimX = BathysphereMovement.facingRight ? 0.34 : -0.34
+        radiusMeters = 12
         cooldown = SONAR_COOLDOWN_FRAMES
 
-        // Clear previous contact readout until the new beam hits something
-        contactReadout = "SWEEPING " + (pulseDir > 0 ? "EAST >" : "< WEST")
+        let sweepSector = BathysphereMovement.facingRight ? "SOUTH-EAST" : "SOUTH-WEST"
+        contactReadout = "PINGING " + sweepSector
         contactTimer = 45
 
         BathysphereSound.playSonarPing()
@@ -160,53 +164,65 @@ namespace BathysphereSonar {
         if (contactTimer > 0) contactTimer--
         if (alarmFlashTimer > 0) alarmFlashTimer--
 
-        // 1. Expand Directional Sonar Cone & Check Cone Intersection
+        // 1. Expand Downward SE/S/SW Sonar Cone & Check Intersections
         if (active) {
             radiusMeters += PULSE_SPEED
-            let minR = Math.max(0, radiusMeters - (PULSE_SPEED + 14))
-            let maxR = radiusMeters + (PULSE_SPEED + 14)
+            let minR = Math.max(0, radiusMeters - (PULSE_SPEED + 18))
+            let maxR = radiusMeters + (PULSE_SPEED + 18)
             let minRSq = minR * minR
             let maxRSq = maxR * maxR
 
+            // Unit vector for center of downward cone (tilted SE or SW)
+            let aimLen = Math.sqrt(pulseAimX * pulseAimX + 1)
+            let dirX = pulseAimX / aimLen
+            let dirY = 1 / aimLen
+            // cos(50 deg) ~= 0.64 -> dot product >= dist * 0.64 means inside the downward cone
+            const CONE_COS = 0.64
+
             let closestHitDist = 999999
             let closestHitObj: AbyssalObject = null
+            let closestBearing = "S"
 
             for (let i = 0; i < targets.length; i++) {
                 let obj = targets[i]
                 if (obj.scanned) continue
 
+                if (Math.abs(obj.worldX) >= BathysphereMovement.WORLD_HALF_WIDTH ||
+                    obj.depth <= 0 || obj.depth >= BathysphereMovement.MAX_DEPTH) {
+                    continue
+                }
+
                 let dx = obj.worldX - pulseOriginX
                 let dy = obj.depth - pulseOriginDepth
 
-                // Must be in front of the submarine's facing direction
-                let forwardDist = dx * pulseDir
-                if (forwardDist <= 0) continue
+                // Must be below (South of) the submarine
+                if (dy < -5) continue
 
-                // Must fall inside the forward sonar cone angle (|dy| <= forwardDist * CONE_SLOPE)
-                if (Math.abs(dy) > forwardDist * CONE_SLOPE) continue
-
-                // Must intersect the expanding wavefront ring
                 let distSq = dx * dx + dy * dy
-                if (distSq >= minRSq && distSq <= maxRSq) {
-                    let exactDist = Math.round(Math.sqrt(distSq))
-                    obj.revealed = true
-                    obj.revealTimer = 210 // Stays visible for 7 seconds
-                    obj.detectedDist = exactDist
+                if (distSq >= minRSq && distSq <= maxRSq && distSq > 0) {
+                    let dist = Math.sqrt(distSq)
+                    // Check if target falls inside the downward SE/S/SW cone
+                    let dot = dx * dirX + dy * dirY
+                    if (dot >= dist * CONE_COS) {
+                        let exactDist = Math.round(dist)
+                        obj.revealed = true
+                        obj.revealTimer = 240 // Stays marked for 8s so player can plan route
+                        obj.detectedDist = exactDist
 
-                    if (exactDist < closestHitDist) {
-                        closestHitDist = exactDist
-                        closestHitObj = obj
+                        if (exactDist < closestHitDist) {
+                            closestHitDist = exactDist
+                            closestHitObj = obj
+                            closestBearing = getSouthBearing(dx, dy)
+                        }
                     }
                 }
             }
 
-            // Trigger Alarm & Distance Readout when the beam detects an object!
             if (closestHitObj != null) {
-                triggerContactAlarm(closestHitDist, closestHitObj.isBeacon)
-                let dirTag = pulseDir > 0 ? "E" : "W"
+                triggerContactAlarm(closestHitObj.isBeacon)
                 let label = closestHitObj.isBeacon ? "BEACON" : "CONTACT"
-                contactReadout = "ALARM! " + label + " " + closestHitDist + "m " + dirTag
-                contactTimer = 150
+                contactReadout = "ALARM! " + label + " " + closestHitDist + "m " + closestBearing
+                contactTimer = 165
             }
 
             if (radiusMeters >= MAX_SONAR_RANGE) {
@@ -214,7 +230,7 @@ namespace BathysphereSonar {
             }
         }
 
-        // 2. Direct Hull Proximity & Scanning
+        // 2. Live Distance Updates & Hull Proximity Scanning
         let subX = BathysphereMovement.subX
         let subDepth = BathysphereMovement.subDepth
 
@@ -222,7 +238,6 @@ namespace BathysphereSonar {
             let obj = targets[i]
             if (obj.revealTimer > 0) {
                 obj.revealTimer--
-                // Live-update distance to submarine while blip is active on screen
                 let dxLive = obj.worldX - subX
                 let dyLive = obj.depth - subDepth
                 obj.detectedDist = Math.round(Math.sqrt(dxLive * dxLive + dyLive * dyLive))
@@ -258,36 +273,48 @@ namespace BathysphereSonar {
         }
     }
 
-    // --- Render Directional Sonar Cone, Target Blips & Distance Readouts ---
+    // --- Render Downward SE/S/SW Sonar Cone, Blips & Distance Readouts ---
     scene.createRenderable(8, function (target: Image, camera: scene.Camera) {
         if (BathysphereIntro.screenState != "PLAY") return
 
-        // 1. Render Forward-Facing Sonar Cone & Curved Wavefront Arc
+        // 1. Render Downward-Sweeping Cone (SE or SW)
         if (active) {
             let cx = BathysphereMap.worldToScreenX(pulseOriginX)
             let cy = BathysphereMap.worldToScreenY(pulseOriginDepth)
             let rPx = Math.max(4, Math.round(radiusMeters * 0.35))
-            let ringCol = radiusMeters < 240 ? 7 : (radiusMeters < 360 ? 6 : 8)
+            let ringCol = radiusMeters < 240 ? 7 : (radiusMeters < 340 ? 6 : 8)
 
-            // Draw upper and lower cone boundary rays (approx +/-38 deg)
-            let endX = cx + Math.round(pulseDir * rPx * 0.79)
-            let endYTop = cy - Math.round(rPx * 0.61)
-            let endYBot = cy + Math.round(rPx * 0.61)
-            target.drawLine(cx, cy, endX, endYTop, 8)
-            target.drawLine(cx, cy, endX, endYBot, 8)
+            // Center angle points straight down (PI/2 = 1.5708 rad), tilted SE (-0.33) or SW (+0.33)
+            let centerAngle = 1.5708 - pulseAimX
+            let leftAngle = centerAngle - CONE_HALF_RAD
+            let rightAngle = centerAngle + CONE_HALF_RAD
 
-            // Draw curved wavefront arc across the cone opening (9 segments)
+            // Draw left and right downward cone boundary rays
+            target.drawLine(
+                cx, cy,
+                cx + Math.round(Math.cos(leftAngle) * rPx),
+                cy + Math.round(Math.sin(leftAngle) * rPx),
+                8
+            )
+            target.drawLine(
+                cx, cy,
+                cx + Math.round(Math.cos(rightAngle) * rPx),
+                cy + Math.round(Math.sin(rightAngle) * rPx),
+                8
+            )
+
+            // Draw curved wavefront arc across the downward cone
             let prevAx = 0
             let prevAy = 0
-            for (let s = 0; s <= 8; s++) {
-                let a = -CONE_HALF_RAD + (s * (CONE_HALF_RAD * 2)) / 8
-                let ax = cx + Math.round(pulseDir * Math.cos(a) * rPx)
+            for (let s = 0; s <= 10; s++) {
+                let a = leftAngle + (s * (CONE_HALF_RAD * 2)) / 10
+                let ax = cx + Math.round(Math.cos(a) * rPx)
                 let ay = cy + Math.round(Math.sin(a) * rPx)
                 if (s > 0) {
                     target.drawLine(prevAx, prevAy, ax, ay, ringCol)
                     if (rPx > 14) {
                         let innerR = rPx - 5
-                        let ix = cx + Math.round(pulseDir * Math.cos(a) * innerR)
+                        let ix = cx + Math.round(Math.cos(a) * innerR)
                         let iy = cy + Math.round(Math.sin(a) * innerR)
                         target.setPixel(ix, iy, 8)
                     }
@@ -297,7 +324,7 @@ namespace BathysphereSonar {
             }
         }
 
-        // 2. Render Detected Object Blips + Live Distance Tag (e.g. "142m")
+        // 2. Render Detected Object Blips + Edge Guidance (Left/Right/Bottom) + Distance
         let blink = Math.idiv(game.runtime(), 120) % 2 == 0
         for (let i = 0; i < targets.length; i++) {
             let obj = targets[i]
@@ -305,27 +332,38 @@ namespace BathysphereSonar {
             let sx = BathysphereMap.worldToScreenX(obj.worldX)
             let sy = BathysphereMap.worldToScreenY(obj.depth)
 
-            if (sx < -12 || sx > 172 || sy < 24 || sy > 110) continue
+            if (sy < 24) continue
 
-            if (obj.scanned) {
+            let clampedX = Math.clamp(8, 152, sx)
+            let clampedY = Math.clamp(28, 96, sy)
+            let isOffScreen = sx < 8 || sx > 152 || sy > 106
+
+            if (obj.scanned && !isOffScreen) {
                 target.drawCircle(sx, sy, 3, 7)
                 target.setPixel(sx, sy, 1)
-            } else if (obj.revealTimer > 0) {
+            } else if (!obj.scanned && obj.revealTimer > 0) {
                 let col = blink ? obj.color : 1
-                target.drawRect(sx - 4, sy - 4, 9, 9, col)
-                target.drawLine(sx - 6, sy, sx + 6, sy, col)
-                target.drawLine(sx, sy - 6, sx, sy + 6, col)
-
-                // Show target label & exact distance in meters right on the sonar contact
-                if (obj.isBeacon) {
-                    target.print("BEACON", sx - 16, sy - 11, 7, image.font5)
+                if (isOffScreen) {
+                    // Show directional arrow along left, right, or bottom edge so player can plan route
+                    let edgeArrow = "v"
+                    if (sx < 8) edgeArrow = "<"
+                    else if (sx > 152) edgeArrow = ">"
+                    target.print(edgeArrow, clampedX - 3, clampedY - 3, col, image.font5)
+                } else {
+                    target.drawRect(sx - 4, sy - 4, 9, 9, col)
+                    target.drawLine(sx - 6, sy, sx + 6, sy, col)
+                    target.drawLine(sx, sy - 6, sx, sy + 6, col)
+                    if (obj.isBeacon) {
+                        target.print("BEACON", sx - 16, sy - 11, 7, image.font5)
+                    }
                 }
                 let distLabel = obj.detectedDist + "m"
-                target.print(distLabel, sx - Math.idiv(distLabel.length * 6, 2), sy + 6, 1, image.font5)
+                let labelX = Math.clamp(4, 156 - distLabel.length * 6, clampedX - Math.idiv(distLabel.length * 6, 2))
+                target.print(distLabel, labelX, clampedY + 6, 1, image.font5)
             }
         }
 
-        // 3. Bottom-Right Sonar Contact Alarm & Distance Readout
+        // 3. Bottom-Right Sonar Contact Alarm & Bearing/Distance Readout
         if (contactTimer > 0) {
             let alarmCol = (alarmFlashTimer > 0 && blink) ? 2 : 7
             target.print(contactReadout, 157 - contactReadout.length * 6, 102, alarmCol, image.font5)
