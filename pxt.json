@@ -14,7 +14,8 @@
         "Sonar.ts",
         "Instruction.ts",
         "Analytics.ts",
-        "Sound.ts"
+        "Sound.ts",
+        "Music.ts"
     ],
     "testFiles": [
         "test.ts"
